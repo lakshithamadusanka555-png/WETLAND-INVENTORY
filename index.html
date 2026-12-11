@@ -1507,6 +1507,7 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
     <script src="https://unpkg.com/leaflet-control-geocoder@2.4.0/dist/Control.Geocoder.js"></script>
+    <script src="vendor/protomaps-leaflet-5.1.0.js"></script>
     
     <!-- ============================================ -->
     <!-- SECTION 9: MAIN APPLICATION JAVASCRIPT -->
@@ -1523,6 +1524,24 @@
             sand: null, coral: null, river: null, lagoon: null, protected: null
         };
         
+        // Wetland data: one vector-tile archive + precomputed statistics (built by scripts/build_tiles.sh).
+        // DATA_BASE can point at object storage; it must allow HTTP Range requests and CORS.
+        const DATA_BASE = window.NWI_DATA_BASE || 'tiles/';
+        const TILES_URL = DATA_BASE + 'wetlands.pmtiles';
+        const WETLAND_LAYERS = ['water', 'paddy', 'marsh', 'mangroves', 'sand', 'coral', 'river', 'lagoon'];
+        let wetlandTiles = null;               // the single protomaps-leaflet layer that draws everything
+        const visibleLayers = new Set();       // which data layers wetlandTiles paints
+        const layerOpacity = {};               // per-layer opacity, 0..1
+        let provinceStats = null;              // stats.json
+
+        // Stand-in for a per-class Leaflet layer: adding/removing it just toggles painting in wetlandTiles,
+        // so map.addLayer/removeLayer/hasLayer keep working everywhere.
+        const WetlandToggle = L.Layer.extend({
+            initialize(name) { this.name = name; },
+            onAdd() { visibleLayers.add(this.name); wetlandTiles.rerenderTiles(); },
+            onRemove() { visibleLayers.delete(this.name); wetlandTiles.rerenderTiles(); }
+        });
+
         // Application State Variables
         let currentProvince = null;
         let protectedAreasLoaded = false;
@@ -1714,6 +1733,25 @@
             });
             
             L.control.scale({imperial: false}).addTo(map);
+
+            // All wetland classes + protected areas come from one tile archive; only the tiles in view are fetched.
+            wetlandTiles = protomapsL.leafletLayer({
+                url: TILES_URL,
+                maxDataZoom: 14,   // must match tippecanoe -z in scripts/build_tiles.sh
+                zIndex: 10,
+                attribution: 'Protected areas: UNEP-WCMC &amp; IUCN, WDPA',
+                paintRules: [...WETLAND_LAYERS, 'protected'].map(layer => ({
+                    dataLayer: layer,
+                    filter: () => visibleLayers.has(layer),
+                    symbolizer: new protomapsL.PolygonSymbolizer({
+                        fill: layerStyles[layer].color,
+                        stroke: layerStyles[layer].color,
+                        width: 0.5,
+                        opacity: () => layerOpacity[layer] ?? layerStyles[layer].fillOpacity
+                    })
+                }))
+            }).addTo(map);
+            map.on('click', onWetlandClick);
         }
         
         function initializeDrawingTools() {
@@ -1947,28 +1985,46 @@
             if (province && province.center) map.setView(province.center, province.zoom || 10);
         }
         
+        async function loadStats() {
+            if (provinceStats) return provinceStats;
+            try {
+                const r = await fetch(DATA_BASE + 'stats.json');
+                if (!r.ok) throw new Error(`stats.json: HTTP ${r.status}`);
+                provinceStats = await r.json();
+            } catch (e) { console.error(e); provinceStats = {}; }
+            return provinceStats;
+        }
+
+        // layerStats totals for one province folder, or the whole island when folder is null.
+        function applyStats(folder) {
+            WETLAND_LAYERS.forEach(layer => {
+                layerStats[layer] = { features: 0, areaSqm: 0 };
+                Object.entries(provinceStats).forEach(([prov, layers]) => {
+                    if (prov.endsWith('Province') && (folder === null || prov === folder) && layers[layer]) {
+                        layerStats[layer].features += layers[layer].features;
+                        layerStats[layer].areaSqm += layers[layer].area_sqm;
+                    }
+                });
+            });
+        }
+
+        function enableLayer(layer) {
+            if (!shapefileLayers[layer]) shapefileLayers[layer] = new WetlandToggle(layer);
+            const checkbox = document.getElementById(`${layer}Layer`);
+            if (checkbox) { checkbox.disabled = false; document.getElementById(`${layer}Opacity`).disabled = false; }
+        }
+
+        // With stats missing we still enable every layer: the tiles themselves do not depend on stats.json.
+        const layersWithData = () => Object.keys(provinceStats).length ? WETLAND_LAYERS.filter(l => layerStats[l].features > 0) : WETLAND_LAYERS;
+
         async function loadWetlandDataForProvince(provinceCode) {
             const folderName = provinceInfo[provinceCode]?.folder;
             if (!folderName) { showNotification('Province folder not found', 'error'); return; }
-            const layers = ['water', 'paddy', 'marsh', 'mangroves', 'sand', 'coral', 'river', 'lagoon'];
-            let loadedCount = 0, totalFeatures = 0, totalAreaSqm = 0;
-            for (const layer of layers) {
-                try {
-                    const response = await fetch(`data/${encodeURIComponent(folderName)}/${layer}_areas.geojson`);
-                    if (!response.ok) throw new Error(`No data for ${layer}`);
-                    const geojsonData = await response.json();
-                    createLayer(layer, geojsonData, provinceCode);
-                    loadedCount++;
-                    totalFeatures += geojsonData.features.length;
-                    geojsonData.features.forEach(f => {
-                        if (f.properties) {
-                            const area = f.properties.area_sqm || f.properties.area_m2 || f.properties.area || 0;
-                            totalAreaSqm += area;
-                        }
-                    });
-                } catch (error) { console.error(`Error loading ${layer}:`, error.message); }
-            }
-            if (loadedCount > 0) showNotification(`Loaded ${loadedCount} wetland layers`, 'info');
+            await loadStats();
+            applyStats(folderName);
+            const present = layersWithData();
+            present.forEach(enableLayer);
+            if (present.length) showNotification(`Loaded ${present.length} wetland layers`, 'info');
             else showNotification(`No wetland data found for ${provinceInfo[provinceCode]?.name}`, 'warning');
         }
         
@@ -1980,84 +2036,17 @@
             isAllSriLankaMode = true;
             currentProvince = 'all';
             document.getElementById('currentProvince').textContent = 'All Sri Lanka';
-            document.getElementById('provinceInfo').innerHTML = `<p><strong>Loading all Sri Lanka wetland data...</strong></p>`;
             document.getElementById('layerPanel').classList.add('active');
             clearAllLayers();
-            resetStatistics();
-            
-            // Set view to entire Sri Lanka
             map.setView([7.8731, 80.7718], 7);
-            
-            const layers = ['water', 'paddy', 'marsh', 'mangroves', 'sand', 'coral', 'river', 'lagoon'];
-            const provinceCodes = Object.keys(provinceInfo);
-            let loadedCount = 0, totalFeatures = 0, totalAreaSqm = 0;
-            
-            // Show loading notification
-            showNotification('Loading all Sri Lanka wetlands... This may take a moment.', 'info');
-            
-            // For each layer type, merge all provinces
-            for (const layer of layers) {
-                let allFeatures = [];
-                for (const provinceCode of provinceCodes) {
-                    const folderName = provinceInfo[provinceCode]?.folder;
-                    if (!folderName) continue;
-                    try {
-                        const response = await fetch(`data/${encodeURIComponent(folderName)}/${layer}_areas.geojson`);
-                        if (!response.ok) continue;
-                        const geojsonData = await response.json();
-                        if (geojsonData.features) {
-                            geojsonData.features.forEach(f => {
-                                if (f.properties) {
-                                    f.properties.province = provinceInfo[provinceCode].name;
-                                }
-                                allFeatures.push(f);
-                            });
-                        }
-                    } catch (error) { /* Skip missing data */ }
-                }
-                if (allFeatures.length > 0) {
-                    const mergedGeoJSON = { type: "FeatureCollection", features: allFeatures };
-                    createLayer(layer, mergedGeoJSON, 'all');
-                    loadedCount++;
-                    totalFeatures += allFeatures.length;
-                    allFeatures.forEach(f => {
-                        if (f.properties) {
-                            const area = f.properties.area_sqm || f.properties.area_m2 || f.properties.area || 0;
-                            totalAreaSqm += area;
-                        }
-                    });
-                }
-            }
-            
-            if (loadedCount > 0) {
-                document.getElementById('provinceInfo').innerHTML = `<p><strong>All Sri Lanka</strong><br>Loaded ${loadedCount} wetland layers with ${totalFeatures.toLocaleString()} features.</p>`;
-                showNotification(`Loaded all Sri Lanka wetlands: ${loadedCount} layers, ${totalFeatures.toLocaleString()} features`, 'success');
-            } else {
-                document.getElementById('provinceInfo').innerHTML = `<p><strong>No data found</strong> for Sri Lanka wetlands.</p>`;
-                showNotification('No wetland data found for Sri Lanka', 'warning');
-            }
+            await loadStats();
+            applyStats(null);
+            const present = layersWithData();
+            present.forEach(enableLayer);
+            const totalFeatures = present.reduce((n, l) => n + layerStats[l].features, 0);
+            document.getElementById('provinceInfo').innerHTML = `<p><strong>All Sri Lanka</strong><br>${present.length} wetland layers, ${totalFeatures.toLocaleString()} features. Select layers to display.</p>`;
+            showNotification(`All Sri Lanka wetlands ready: ${present.length} layers`, 'success');
             updateStatisticsDisplay();
-        }
-        
-        function createLayer(layerName, geojsonData, provinceCode) {
-            if (shapefileLayers[layerName]) map.removeLayer(shapefileLayers[layerName]);
-            shapefileLayers[layerName] = L.geoJSON(geojsonData, {
-                style: layerStyles[layerName],
-                renderer: L.canvas(),
-                onEachFeature: (f, l) => {
-                    l.on('click', e => showFeatureInfo(f, e.latlng, provinceCode));
-                    if (f.properties) {
-                        const areaSqm = f.properties.area_sqm || f.properties.area_m2 || f.properties.area || 0;
-                        layerStats[layerName].areaSqm += areaSqm;
-                    }
-                }
-            });
-            layerStats[layerName].features = geojsonData.features.length;
-            const checkbox = document.getElementById(`${layerName}Layer`);
-            if (checkbox) {
-                checkbox.disabled = false;
-                document.getElementById(`${layerName}Opacity`).disabled = false;
-            }
         }
         
         function clearAllLayers() {
@@ -2085,21 +2074,12 @@
         // ============================================
         
         async function loadProtectedAreas() {
-            try {
-                const response = await fetch(`data/protected_areas.geojson`);
-                if (!response.ok) throw new Error("No protected areas data");
-                const geojsonData = await response.json();
-                shapefileLayers.protected = L.geoJSON(geojsonData, {
-                    style: layerStyles.protected,
-                    renderer: L.canvas(),
-                    onEachFeature: (f, l) => l.on('click', e => showProtectedAreaInfo(f, e.latlng))
-                });
-                layerStats.protected.features = geojsonData.features.length;
-                document.getElementById('protectedLayer').disabled = false;
-                document.getElementById('protectedOpacity').disabled = false;
-                protectedAreasLoaded = true;
-                console.log(`✓ Protected areas loaded: ${geojsonData.features.length} features`);
-            } catch (error) { console.error("Error loading protected areas:", error); }
+            shapefileLayers.protected = new WetlandToggle('protected');
+            document.getElementById('protectedLayer').disabled = false;
+            document.getElementById('protectedOpacity').disabled = false;
+            protectedAreasLoaded = true;
+            await loadStats();
+            layerStats.protected.features = provinceStats['protected areas']?.protected?.features || 0;
         }
         
         function toggleProtectedAreas() {
@@ -2129,7 +2109,7 @@
         // 9.14: FEATURE INFO FUNCTIONS
         // ============================================
         
-        function showFeatureInfo(feature, latlng, provinceCode) {
+        function showFeatureInfo(feature, latlng, provinceCode, layerName) {
             let provinceName = 'Sri Lanka';
             if (provinceCode !== 'all' && provinceInfo[provinceCode]) {
                 provinceName = provinceInfo[provinceCode].name;
@@ -2138,13 +2118,14 @@
             }
             let areaText = '';
             if (feature.properties) {
-                const areaSqm = feature.properties.area_sqm || feature.properties.area_m2 || feature.properties.area || 0;
-                if (areaSqm > 0) {
+                const areaSqm = feature.properties.Area || feature.properties.area_sqm || feature.properties.area_m2 || feature.properties.area || 0;
+                // In these files "Area" is left over from before the polygons were merged, so it is wrong.
+                if (areaSqm > 0 && !['water', 'coral', 'lagoon'].includes(layerName)) {
                     areaText = `<p><strong>Area:</strong> ${formatAreaFromSqm(areaSqm)}</p>`;
                 }
             }
-            let html = `<div style="padding:12px"><h4 style="margin:0 0 10px 0;color:#28537D;">Wetland Feature</h4><p><strong>Province:</strong> ${provinceName}</p>${areaText}`;
-            if (feature.properties) Object.entries(feature.properties).forEach(([k,v]) => { if(v && k !== 'province' && !k.includes('area')) html += `<p><strong>${k}:</strong> ${v}</p>`; });
+            let html = `<div style="padding:12px"><h4 style="margin:0 0 10px 0;color:#28537D;">${layerName ? getLayerDisplayName(layerName) : 'Wetland Feature'}</h4><p><strong>Province:</strong> ${provinceName}</p>${areaText}`;
+            if (feature.properties) Object.entries(feature.properties).forEach(([k,v]) => { if(v && k !== 'province' && !k.toLowerCase().includes('area')) html += `<p><strong>${k}:</strong> ${v}</p>`; });
             html += `<p><strong>Coordinates:</strong> ${latlng.lat.toFixed(4)}, ${latlng.lng.toFixed(4)}</p></div>`;
             L.popup().setLatLng(latlng).setContent(html).openOn(map);
         }
@@ -2176,7 +2157,8 @@
             const opacity = opacityValue / 100;
             updateOpacityDisplay(layerName, opacityValue);
             if (shapefileLayers[layerName]) {
-                shapefileLayers[layerName].eachLayer(l => l.setStyle({ fillOpacity: opacity, opacity: opacity }));
+                layerOpacity[layerName] = opacity;
+                wetlandTiles.rerenderTiles();
             }
         }
         
@@ -2212,6 +2194,76 @@
             updateStatisticsDisplay();
         }
         
+        // ============================================
+        // TILE ACCESS: feature popups and geometry for buffer analysis
+        // ============================================
+
+        function onWetlandClick(e) {
+            if (isPickingCoordinates) return;
+            const picked = [...wetlandTiles.queryTileFeaturesDebug(e.latlng.lng, e.latlng.lat).values()].flat()
+                .filter(p => visibleLayers.has(p.layerName));
+            if (!picked.length) return;
+            const top = picked[picked.length - 1];   // last painted = drawn on top
+            const feature = { properties: top.feature.props };
+            if (top.layerName === 'protected') showProtectedAreaInfo(feature, e.latlng);
+            else showFeatureInfo(feature, e.latlng, currentProvince || 'all', top.layerName);
+        }
+
+        function tileToLngLat(z, x, y, px, py, size) {
+            const n = 2 ** z, X = (x + px / size) / n, Y = (y + py / size) / n;
+            return [X * 360 - 180, Math.atan(Math.sinh(Math.PI * (1 - 2 * Y))) * 180 / Math.PI];
+        }
+        const ringArea = r => r.reduce((a, p, i) => { const q = r[(i + 1) % r.length]; return a + p.x * q.y - q.x * p.y; }, 0);
+        let analysisSource = null;
+
+        // GeoJSON polygons of the given layers inside a lng/lat bbox, read straight from the tile archive.
+        // Each piece is clipped to its own tile, so pieces of one polygon never overlap and areas add up.
+        async function featuresInBbox([w, s, e, n], layers) {
+            const out = {};
+            if (!layers.length) return out;
+            analysisSource ||= new protomapsL.PmtilesSource(TILES_URL, false);
+            const lon2x = (lon, z) => Math.floor((lon + 180) / 360 * 2 ** z);
+            const lat2y = (lat, z) => Math.floor((1 - Math.log(Math.tan(lat * Math.PI / 180) + 1 / Math.cos(lat * Math.PI / 180)) / Math.PI) / 2 * 2 ** z);
+            // Caps at 256 tiles by dropping to coarser zooms (radius > ~15 km); those zooms omit
+            // the smallest polygons, so very large buffers slightly under-count. Server-side query if that matters.
+            let z = 14;
+            while (z > 10 && (lon2x(e, z) - lon2x(w, z) + 1) * (lat2y(s, z) - lat2y(n, z) + 1) > 256) z--;
+            const size = 4096, jobs = [];
+            for (let x = lon2x(w, z); x <= lon2x(e, z); x++) {
+                for (let y = lat2y(n, z); y <= lat2y(s, z); y++) {
+                    jobs.push(analysisSource.get({ z, x, y }, size).then(data => {
+                        const [tw, tn] = tileToLngLat(z, x, y, 0, 0, size), [te, ts] = tileToLngLat(z, x, y, size, size, size);
+                        for (const layer of layers) {
+                            for (const f of data.get(layer) || []) {
+                                if (f.geomType !== 3) continue;   // polygons only
+                                const polys = [];
+                                let exterior = 0;                 // winding sign of the first (outer) ring
+                                for (const ring of f.geom) {
+                                    const a = Math.sign(ringArea(ring));
+                                    if (!a || ring.length < 3) continue;
+                                    const coords = ring.map(p => tileToLngLat(z, x, y, p.x, p.y, size));
+                                    const [f0, fl] = [coords[0], coords[coords.length - 1]];
+                                    if (f0[0] !== fl[0] || f0[1] !== fl[1]) coords.push(f0);
+                                    if (!exterior || a === exterior) { exterior ||= a; polys.push([coords]); }
+                                    else if (polys.length) polys[polys.length - 1].push(coords);
+                                }
+                                if (!polys.length) continue;
+                                const clipped = turf.bboxClip(turf.multiPolygon(polys, f.props), [tw, ts, te, tn]);
+                                // bboxClip leaves 0-3 point rings where a ring only grazes the tile edge; they make
+                                // the polygon invalid and turf.intersect throw. Drop them (and polygons whose outer ring went).
+                                clipped.geometry.coordinates = clipped.geometry.coordinates
+                                    .filter(p => p[0] && p[0].length >= 4)
+                                    .map(p => p.filter(r => r.length >= 4));
+                                if (clipped.geometry.coordinates.length) (out[layer] ||= []).push(clipped);
+                            }
+                        }
+                    }).catch(err => console.warn(`tile ${z}/${x}/${y}:`, err)));
+                }
+            }
+            await Promise.all(jobs);
+            return out;
+        }
+
         // ============================================
         // 9.16: BUFFER ZONE ANALYSIS FUNCTIONS
         // ============================================
@@ -2266,76 +2318,44 @@
             
             const wetlandLayers = ['water', 'paddy', 'marsh', 'mangroves', 'sand', 'coral', 'river', 'lagoon', 'protected'];
             
+            let skippedPieces = 0;
+            const tileFeatures = await featuresInBbox(turf.bbox(bufferPolygon), wetlandLayers.filter(l => visibleLayers.has(l)));
             for (const layer of wetlandLayers) {
-                if (shapefileLayers[layer] && map.hasLayer(shapefileLayers[layer])) {
-                    let layerArea = 0;
-                    
-                    shapefileLayers[layer].eachLayer(function(featureLayer) {
-                        if (featureLayer.feature && featureLayer.feature.geometry) {
-                            try {
-                                const featureGeoJSON = featureLayer.toGeoJSON();
-                                const intersection = turf.intersect(bufferPolygon, featureGeoJSON);
-                                
-                                if (intersection) {
-                                    const intersectionArea = turf.area(intersection);
-                                    if (intersectionArea > 0.1) {
-                                        layerArea += intersectionArea;
-                                        const clippedFeature = {
-                                            type: "Feature",
-                                            geometry: intersection.geometry,
-                                            properties: {
-                                                ...featureLayer.feature.properties,
-                                                wetland_type: getLayerDisplayName(layer),
-                                                original_layer: layer,
-                                                area_within_buffer_sqm: intersectionArea,
-                                                buffer_center_lat: lat,
-                                                buffer_center_lng: lng,
-                                                buffer_radius_km: bufferKm
-                                            }
-                                        };
-                                        currentBufferFeatures.push(clippedFeature);
-                                    }
-                                }
-                            } catch(e) {
-                                try {
-                                    const centroid = turf.centroid(featureGeoJSON);
-                                    const isWithin = turf.booleanPointInPolygon(centroid, bufferPolygon);
-                                    if (isWithin) {
-                                        let area = 0;
-                                        if (featureLayer.feature.properties) {
-                                            area = featureLayer.feature.properties.area_sqm || 
-                                                   featureLayer.feature.properties.area_m2 || 
-                                                   featureLayer.feature.properties.area || 0;
-                                        }
-                                        if (area === 0) area = turf.area(featureGeoJSON);
-                                        if (area > 0) {
-                                            layerArea += area;
-                                            const downloadFeature = JSON.parse(JSON.stringify(featureLayer.feature));
-                                            downloadFeature.properties = downloadFeature.properties || {};
-                                            downloadFeature.properties.wetland_type = getLayerDisplayName(layer);
-                                            downloadFeature.properties.original_layer = layer;
-                                            downloadFeature.properties.estimated_area_sqm = area;
-                                            downloadFeature.properties.buffer_center_lat = lat;
-                                            downloadFeature.properties.buffer_center_lng = lng;
-                                            downloadFeature.properties.buffer_radius_km = bufferKm;
-                                            currentBufferFeatures.push(downloadFeature);
-                                        }
-                                    }
-                                } catch(e2) {}
-                            }
+                if (!(shapefileLayers[layer] && map.hasLayer(shapefileLayers[layer]))) continue;
+                let layerArea = 0;
+                for (const f of tileFeatures[layer] || []) {
+                    let intersection = null;
+                    try { intersection = turf.intersect(bufferPolygon, f); }
+                    catch (e) { skippedPieces++; console.warn('Buffer: could not intersect feature', f.properties, e); continue; }
+                    if (!intersection) continue;
+                    const intersectionArea = turf.area(intersection);
+                    if (intersectionArea <= 0.1) continue;
+                    layerArea += intersectionArea;
+                    currentBufferFeatures.push({
+                        type: "Feature",
+                        geometry: intersection.geometry,
+                        properties: {
+                            ...f.properties,
+                            wetland_type: getLayerDisplayName(layer),
+                            original_layer: layer,
+                            area_within_buffer_sqm: intersectionArea,
+                            buffer_center_lat: lat,
+                            buffer_center_lng: lng,
+                            buffer_radius_km: bufferKm
                         }
                     });
-                    
-                    if (layerArea > 0) {
-                        analysisResults[layer] = {
-                            displayName: getLayerDisplayName(layer),
-                            totalAreaSqm: layerArea,
-                            color: layerColors[layer]
-                        };
-                        totalAreaSqm += layerArea;
-                    }
+                }
+                if (layerArea > 0) {
+                    analysisResults[layer] = {
+                        displayName: getLayerDisplayName(layer),
+                        totalAreaSqm: layerArea,
+                        color: layerColors[layer]
+                    };
+                    totalAreaSqm += layerArea;
                 }
             }
+            
+            if (skippedPieces) showNotification(`${skippedPieces} wetland piece(s) had invalid geometry and were not counted`, 'warning');
             
             lastBufferAnalysis = {
                 lat: lat, lng: lng, bufferKm: bufferKm,
